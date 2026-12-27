@@ -1,236 +1,201 @@
-"""
-Backend RAG - Guías Médicas
-POST /preguntar  → pregunta → ChromaDB → Claude Haiku → respuesta + fuente
-GET  /health     → healthcheck
-GET  /           → sirve el frontend
+"""HTTP API and web page.
+
+POST /ask      question to answer, with its sources
+POST /search   question to passages, without calling the model
+GET  /health   what is loaded
+GET  /         web page
 """
 
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from __future__ import annotations
+
+import json
+import logging
+import time
+import uuid
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 from pathlib import Path
-import chromadb
-from sentence_transformers import SentenceTransformer
-import anthropic
-import os
-from dotenv import load_dotenv
 
-load_dotenv()
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
-# ── Configuración ──────────────────────────────────────────────
-CHROMA_DIR   = Path(os.getenv("CHROMA_DIR", "data/chroma_db"))
-COLLECTION   = "guias_medicas"
-MODEL_NAME   = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-N_RESULTS    = 10        # ↑ de 5 a 10 para tener más candidatos
-HAIKU_MODEL  = os.getenv("HAIKU_MODEL", "claude-haiku-4-5")
+from backend.answer import ModelError, write_answer
+from backend.config import Settings
+from backend.keywords import KeywordIndex, Passage
+from backend.search import Searcher, SearchResult
 
-# Expansión de consulta: sinónimos clínicos frecuentes
-EXPANSIONES = {
-    "tratamiento":    ["tratamiento", "manejo", "terapéutica", "esquema farmacológico", "medicamento"],
-    "diagnóstico":    ["diagnóstico", "criterios diagnósticos", "identificación", "detección"],
-    "síntomas":       ["síntomas", "manifestaciones clínicas", "signos", "cuadro clínico"],
-    "dosis":          ["dosis", "dosificación", "posología", "cantidad"],
-    "prevención":     ["prevención", "profilaxis", "medidas preventivas"],
-    "complicaciones": ["complicaciones", "efectos adversos", "riesgos", "pronóstico"],
-    "seguimiento":    ["seguimiento", "monitoreo", "control", "vigilancia"],
-}
-
-# ── Inicialización ─────────────────────────────────────────────
-print("Cargando modelo de embeddings...")
-embed_model = SentenceTransformer(MODEL_NAME)
-
-print("Conectando a ChromaDB...")
-
-sqlite_path = CHROMA_DIR / "chroma.sqlite3"
-if sqlite_path.exists():
-    import sqlite3 as _sqlite3
-    try:
-        _conn = _sqlite3.connect(str(sqlite_path))
-        _conn.execute("PRAGMA integrity_check")
-        _conn.close()
-    except Exception as _e:
-        print(f"⚠️  chroma.sqlite3 corrupto ({_e}), eliminando...")
-        sqlite_path.unlink()
-
-chroma_client = chromadb.PersistentClient(path=str(CHROMA_DIR))
-
-collection = None
-try:
-    collection = chroma_client.get_collection(COLLECTION)
-    print(f"✅ Backend listo — {collection.count()} chunks indexados")
-except Exception:
-    print("⚠️  Colección no encontrada — ejecuta scripts/indexar.py y reinicia el servidor.")
-
-print("Inicializando cliente Anthropic...")
-ai_client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
-
-# ── App ────────────────────────────────────────────────────────
-app = FastAPI(title="RAG Guías Médicas")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# ── Modelos ────────────────────────────────────────────────────
-class Pregunta(BaseModel):
-    texto: str
-
-class Fuente(BaseModel):
-    archivo: str
-    pagina: int
-    fragmento: str
-
-class Respuesta(BaseModel):
-    respuesta: str
-    fuentes: list[Fuente]
-
-# ── Query expansion ────────────────────────────────────────────
-def expandir_consulta(texto: str) -> list[str]:
-    """
-    Genera variantes de búsqueda para mejorar recall semántico.
-    Siempre incluye la pregunta original + variantes por sinónimos clínicos.
-    """
-    variantes = [texto]
-    texto_lower = texto.lower()
-    for termino, sinonimos in EXPANSIONES.items():
-        if termino in texto_lower:
-            for sin in sinonimos:
-                if sin != termino:
-                    variante = texto_lower.replace(termino, sin)
-                    if variante not in variantes:
-                        variantes.append(variante)
-            break  # solo expandir el primer término encontrado
-    return variantes[:4]  # máximo 4 variantes para no disparar latencia
+log = logging.getLogger("uvicorn.error")
+FRONTEND = Path(__file__).parent.parent / "frontend"
 
 
-def buscar_chunks(texto: str) -> list[dict]:
-    """
-    Búsqueda con query expansion: combina resultados de múltiples variantes,
-    deduplica por id y ordena por distancia (menor = más relevante).
-    """
-    variantes = expandir_consulta(texto)
-    embeddings = embed_model.encode(variantes).tolist()
+class Question(BaseModel):
+    question: str = Field(min_length=1)
 
-    vistos = {}  # id → chunk con menor distancia
 
-    for emb in embeddings:
-        resultados = collection.query(
-            query_embeddings=[emb],
-            n_results=N_RESULTS,
-            include=["documents", "metadatas", "distances"]
+class Source(BaseModel):
+    number: int
+    guide: str
+    title: str
+    file: str
+    page: int
+    text: str
+
+
+class Citation(BaseModel):
+    text: str
+    source: int
+    quote: str
+
+
+class SearchReply(BaseModel):
+    sources: list[Source]
+    confident: bool
+    milliseconds: dict[str, int]
+
+
+class AskReply(BaseModel):
+    answered: bool
+    answer: str
+    statements: list[Citation]
+    removed: int = Field(description="Statements taken out because their quote is not in the source")
+    sources: list[Source]
+    model: str | None = None
+    cost_usd: float | None = None
+    milliseconds: dict[str, int]
+
+
+def load_searcher(settings: Settings) -> Searcher:
+    from backend.models import Embedder, Reranker
+    from backend.vectors import VectorIndex
+
+    return Searcher(
+        VectorIndex(settings.chroma_dir, settings.collection),
+        KeywordIndex(settings.keywords_db),
+        Embedder(),
+        Reranker() if settings.rerank else None,
+    )
+
+
+def load_client():
+    import anthropic
+
+    return anthropic.Anthropic(timeout=60, max_retries=3)
+
+
+def create_app(settings: Settings | None = None, searcher: Searcher | None = None, client=None) -> FastAPI:
+    """Build the app. The tests pass their own searcher and client; the server loads the real ones."""
+    settings = settings or Settings.from_env()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.searcher = searcher or load_searcher(settings)
+        app.state.client = client or load_client()
+        yield
+
+    app = FastAPI(title="Clinical guidelines RAG", lifespan=lifespan)
+    if settings.allowed_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(settings.allowed_origins),
+            allow_methods=["GET", "POST"],
+            allow_headers=["content-type"],
         )
-        for doc, meta, dist in zip(
-            resultados["documents"][0],
-            resultados["metadatas"][0],
-            resultados["distances"][0]
-        ):
-            chunk_id = f"{meta['archivo']}__p{meta['pagina']}__c{meta.get('chunk', 0)}"
-            if chunk_id not in vistos or dist < vistos[chunk_id]["distancia"]:
-                vistos[chunk_id] = {
-                    "texto":     doc,
-                    "archivo":   meta["archivo"],
-                    "pagina":    meta["pagina"],
-                    "chunk":     meta.get("chunk", 0),
-                    "distancia": dist,
-                }
+    recent: dict[str, deque] = defaultdict(deque)
 
-    # Ordenar por relevancia y devolver los 8 mejores
-    ordenados = sorted(vistos.values(), key=lambda x: x["distancia"])
-    return ordenados[:8]
+    def admit(request: Request, body: Question) -> str:
+        """Check the question before any work is done for it."""
+        question = body.question.strip()
+        if not question:
+            raise HTTPException(422, "Escribe una pregunta.")
+        if len(question) > settings.max_question_chars:
+            raise HTTPException(422, f"La pregunta puede tener hasta {settings.max_question_chars} caracteres.")
+        now, times = time.monotonic(), recent[request.client.host if request.client else ""]
+        while times and now - times[0] > 60:
+            times.popleft()
+        if len(times) >= settings.questions_per_minute:
+            raise HTTPException(429, "Demasiadas preguntas en un minuto. Espera un momento.")
+        times.append(now)
+        return question
 
+    def confident(result: SearchResult) -> bool:
+        return bool(result.passages) and (result.score is None or result.score >= settings.min_score)
 
-# ── Prompt ─────────────────────────────────────────────────────
-SYSTEM_PROMPT = """Eres un asistente médico especializado en Guías de Práctica Clínica (GPC) mexicanas del IMSS.
+    @app.get("/health")
+    def health() -> dict:
+        return {"status": "ok", "model": settings.model, "rerank": settings.rerank, **app.state.searcher.keywords.count()}
 
-Tu tarea es responder preguntas usando ÚNICAMENTE la información de los fragmentos proporcionados.
-
-REGLAS:
-1. Si la pregunta tiene opciones (A), B), C)...), identifica cuál es la correcta según la GPC y explica por qué.
-2. Cita el fragmento exacto de la GPC que respalda tu respuesta (entre comillas).
-3. Si el fragmento contiene una tabla o algoritmo, descríbelo claramente en tu respuesta.
-4. Sé directo y preciso. No inventes información que no esté en los fragmentos.
-5. Si los fragmentos no contienen información suficiente para responder, dilo explícitamente indicando qué sí encontraste.
-6. Responde siempre en español médico claro."""
-
-def construir_prompt(pregunta: str, chunks: list[dict]) -> str:
-    contexto = ""
-    for i, chunk in enumerate(chunks, 1):
-        contexto += (
-            f"\n[Fragmento {i} | {chunk['archivo']} | p.{chunk['pagina']}]\n"
-            f"{chunk['texto']}\n"
-            f"{'─'*60}\n"
+    @app.post("/search")
+    def search(body: Question, request: Request) -> SearchReply:
+        result = app.state.searcher.search(admit(request, body))
+        return SearchReply(
+            sources=_sources(result.passages), confident=confident(result), milliseconds=result.milliseconds
         )
 
-    return f"""Usa los siguientes fragmentos de Guías de Práctica Clínica para responder la pregunta.
+    @app.post("/ask")
+    def ask(body: Question, request: Request) -> AskReply:
+        question = admit(request, body)
+        request_id = uuid.uuid4().hex[:8]
+        result = app.state.searcher.search(question)
+        times = dict(result.milliseconds)
+        reply = AskReply(answered=False, answer="", statements=[], removed=0, sources=[], milliseconds=times)
+        entry = {"request": request_id, "score": result.score}
 
-FRAGMENTOS:
-{contexto}
+        if not confident(result):
+            # Nothing in the guidelines looks like the question: do not pay for an answer.
+            reply.answer = "Las guías no parecen hablar de eso. Intenta con el nombre de la enfermedad o del tratamiento."
+            _log(entry | {"outcome": "off_topic", "ms": times})
+            return reply
 
-PREGUNTA:
-{pregunta}
+        started = time.perf_counter()
+        try:
+            answer = write_answer(app.state.client, settings.model, question, result.passages)
+        except Exception as exc:
+            # The reason goes to the log. The user gets a message without internal details.
+            log.error("request %s: %s: %s", request_id, type(exc).__name__, exc)
+            detail = "El modelo no pudo responder. Intenta de nuevo en un momento."
+            raise HTTPException(502 if isinstance(exc, ModelError) else 503, f"{detail} Referencia: {request_id}") from exc
+        times["model"] = round(1000 * (time.perf_counter() - started))
 
-INSTRUCCIONES:
-- Si hay opciones (A, B, C...), indica cuál es correcta y cita el fragmento que lo justifica.
-- Si hay tablas o algoritmos en los fragmentos, incorpóralos en tu respuesta.
-- Indica siempre la fuente al final: [Fuente: NOMBRE_PDF, p. X]
-- Si ningún fragmento responde directamente, indica qué información sí encontraste y sugiere reformular la pregunta."""
-
-
-# ── Endpoints ──────────────────────────────────────────────────
-@app.get("/health")
-def health():
-    chunks = collection.count() if collection else 0
-    return {"status": "ok", "chunks": chunks}
-
-@app.post("/preguntar", response_model=Respuesta)
-def preguntar(body: Pregunta):
-    import traceback
-    try:
-        if collection is None:
-            raise HTTPException(status_code=503, detail="El índice no está disponible.")
-
-        if not body.texto.strip():
-            raise HTTPException(status_code=400, detail="La pregunta no puede estar vacía.")
-
-        chunks = buscar_chunks(body.texto)
-
-        mensaje = ai_client.messages.create(
-            model=HAIKU_MODEL,
-            max_tokens=1500,   # ↑ de 1024 a 1500 para tablas/algoritmos
-            system=SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": construir_prompt(body.texto, chunks)}]
+        reply.answered, reply.answer = answer.answered, answer.text
+        reply.statements = [Citation(text=s.text, source=s.passage, quote=s.quote) for s in answer.statements]
+        reply.removed = len(answer.unsupported)
+        reply.sources = _sources(result.passages)
+        reply.model, reply.cost_usd, reply.milliseconds = answer.model, answer.cost_usd, times
+        _log(
+            entry
+            | {
+                "outcome": "answered" if answer.answered else "not_found",
+                "statements": len(answer.statements),
+                "removed": len(answer.unsupported),
+                "input_tokens": answer.input_tokens,
+                "output_tokens": answer.output_tokens,
+                "cost_usd": answer.cost_usd,
+                "ms": times,
+            }
         )
+        return reply
 
-        respuesta_texto = mensaje.content[0].text
+    @app.get("/", include_in_schema=False)
+    def page() -> FileResponse:
+        return FileResponse(FRONTEND / "index.html")
 
-        fuentes = [
-            Fuente(
-                archivo=c["archivo"],
-                pagina=c["pagina"],
-                fragmento=c["texto"][:300]
-            )
-            for c in chunks
-        ]
-
-        return Respuesta(respuesta=respuesta_texto, fuentes=fuentes)
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+    app.mount("/", StaticFiles(directory=FRONTEND), name="static")
+    return app
 
 
-# ── Frontend (debe ir al final) ────────────────────────────────
-FRONTEND_DIR = Path(__file__).parent.parent / "frontend"
+def _sources(passages: list[Passage]) -> list[Source]:
+    return [
+        Source(number=n, guide=p.guide, title=p.title, file=p.file, page=p.page, text=p.text)
+        for n, p in enumerate(passages, start=1)
+    ]
 
-@app.get("/")
-def serve_frontend():
-    return FileResponse(FRONTEND_DIR / "index.html")
 
-app.mount("/", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+def _log(entry: dict) -> None:
+    """One JSON line per question. The question itself is not logged: it can be about a patient."""
+    log.info(json.dumps(entry))
+
+
+app = create_app()
