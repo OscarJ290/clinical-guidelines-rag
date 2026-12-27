@@ -17,6 +17,7 @@ from pathlib import Path
 from backend.text import guide_code
 
 OVERRIDES = Path(__file__).parent / "title_overrides.json"
+LOW, UP = "a-záéíóúüñ", "A-ZÁÉÍÓÚÜÑ"
 
 NOISE = [
     re.compile(pattern, re.IGNORECASE)
@@ -27,7 +28,8 @@ NOISE = [
         r"gu[ií]a\s*de\s*referencia\s*r[aá]pida|referencia\s*r[aá]pida",
         r"n[uú]mero\s*de\s*registro\s*:?",
         r"\b(IMSS|SSA|SS|ISSSTE|DIF|SEDENA|SEMAR)\s*[-–]+\s*[\dx#]{2,3}\s*[-–]+\s*[\dx#]{2}(\s*[-–]\s*(ER|RR))?",
-        r"\bgpc\b|gpc\b|\bcentec\b|\bcenetec\b|director\s*general|actualizaci[oó]n\s*\d*",
+        r"\bS\s*[-–]+\s*\d{3}\s*[-–]+\s*\d{2}\b|[<(]\s*instituci[oó]n\s*[>)].*",
+        r"\bgpc|gpc\b|\bcentec\b|\bcenetec\b|director\s*general|actualizaci[oó]n\s*\d*",
     )
 ]
 # Where the title ends and the legal page or the body begins.
@@ -48,7 +50,9 @@ def clean_title(text: str) -> str:
     text = END.split(text)[0]
     for pattern in NOISE:
         text = pattern.sub(" ", text)
-    text = re.sub(r"(?<=[a-záéíóúñ])(?=[A-ZÁÉÍÓÚÑ]{3,})", " ", text)  # delNEUROBLASTOMA
+    # Glued words: "delNEUROBLASTOMA", "yTratamiento", "CRÓNICAen" and "CRÓNICAEn".
+    text = re.sub(f"(?<=[{LOW}])(?=[{UP}]{{3}}|[{UP}][{LOW}])", " ", text)
+    text = re.sub(f"(?<=[{UP}]{{3}})(?=(?:[Ee]n|[Dd]el?|[Ll][ao]s?|[Cc]on|[Pp]or|[Pp]ara)\\b)", " ", text)
     text = re.sub(r"(?<=[,;:])(?=\S)", " ", text)
     text = _once(" ".join(text.split()))
     text = re.sub(r"^\d{1,3}\s+|\s+\d{1,4}$", "", text)
@@ -109,7 +113,7 @@ def _once(text: str) -> str:
 def _mess(title: str) -> float:
     words = title.casefold().split()
     lonely = sum(len(w) == 1 and w not in "yoea123" for w in words)
-    glued = len(re.findall(r"[a-záéíóúñ](?=[A-ZÁÉÍÓÚÑ])", title))
+    glued = len(re.findall(f"[{LOW}](?=[{UP}])", title))
     tripled = len(re.findall(r"([^\W\d])\1\1", title.casefold()))
     repeated = len(words) - len(set(words)) - sum(words.count(w) - 1 for w in set(words) if len(w) < 4)
     return 5 * bool(NOT_A_TITLE.search(title)) + 2 * tripled + lonely + glued + repeated + 3 * (len(title) > 190)
