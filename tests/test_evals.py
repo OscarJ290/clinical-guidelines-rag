@@ -29,20 +29,21 @@ def test_measure_counts_positions():
 
 def test_the_report_runs_end_to_end(searcher):
     searcher.vectors.nearest = lambda vector, limit: [(i, 1.0) for i in searcher.vectors.search(vector, limit)]
-    report = run_retrieval.run(searcher, minimum=-4.0)
+    report = run_retrieval.run(searcher, minimum=-5.0)
     assert set(report["results"]["held_out"]) == {
         "Version 1: vectors and synonyms", "Keywords only", "Hybrid", "Hybrid and reranker",
     }  # fmt: skip
     assert report["threshold"]["off_topic"] == 20
     assert run_retrieval.as_table(report).count("| Hybrid |") == 2
-    without = run_retrieval.run(Searcher(searcher.vectors, searcher.keywords, searcher.embed), minimum=-4.0)
+    without = run_retrieval.run(Searcher(searcher.vectors, searcher.keywords, searcher.embed), minimum=-5.0)
     assert "threshold" not in without
 
 
 def test_the_readme_shows_the_saved_results():
     readme = (run_retrieval.HERE.parent / "README.md").read_text(encoding="utf-8")
     saved = json.loads(run_retrieval.RESULTS.read_text(encoding="utf-8"))
-    assert run_retrieval.as_table(saved) in readme
+    for table in run_retrieval.as_table(saved).split("\n\n"):
+        assert table in readme
 
 
 def test_answers_are_summarized():

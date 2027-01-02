@@ -18,7 +18,7 @@ class Settings:
     model: str = "claude-haiku-5-5"
     rerank: bool = True
     # Below this score of the reranker the question is not answered. Measured, see evals.
-    min_score: float = -4.0
+    min_score: float = -5.0
     max_question_chars: int = 1000
     questions_per_minute: int = 20
     allowed_origins: tuple[str, ...] = ()
