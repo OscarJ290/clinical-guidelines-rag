@@ -56,7 +56,8 @@ def clean_title(text: str) -> str:
     text = re.sub(r"(?<=[,;:])(?=\S)", " ", text)
     text = _once(" ".join(text.split()))
     text = re.sub(r"^\d{1,3}\s+|\s+\d{1,4}$", "", text)
-    return text.strip(" .:-–")[:220]
+    text = text.strip(" .:-–")[:220]
+    return text[:1].upper() + text[1:]
 
 
 def running_title(pages: list[str]) -> str:

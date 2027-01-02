@@ -31,7 +31,7 @@ from backend.titles import best_title, clean_title, read_titles, running_title
             "gpcDiagnóstico yTratamiento de laURTICARIA CRÓNICAen adultosEn los tres niveles",
             "Diagnóstico y Tratamiento de la URTICARIA CRÓNICA en adultos En los tres niveles",
         ),
-        ("tratamiento de la infección nfección nfección nfección de vías", "tratamiento de la infección de vías"),
+        ("tratamiento de la infección nfección nfección nfección de vías", "Tratamiento de la infección de vías"),
     ],
 )
 def test_covers(cover, title):
