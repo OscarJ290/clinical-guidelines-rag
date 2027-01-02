@@ -7,10 +7,11 @@ passage is embedded again.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections.abc import Iterable
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from backend.text import guide_code, search_terms
@@ -29,6 +30,11 @@ CREATE VIRTUAL TABLE passages_fts USING fts5(
     title, text, content='passages', content_rowid='rowid', tokenize="unicode61 remove_diacritics 2"
 );
 """
+
+
+REACH = 300  # characters taken at most from each neighbour to finish a sentence
+SENTENCE_START = re.compile(r"[.;:?!]\s+|\n\s*\n|\n(?=\s*[•*A-ZÁÉÍÓÚÑ\d])")
+SENTENCE_END = re.compile(r"[.?!](?=\s|$)|\n\s*\n")
 
 
 @dataclass(frozen=True)
@@ -93,6 +99,24 @@ class KeywordIndex:
             found = {row[0]: Passage(*row) for row in db.execute(sql, ids)}
         return [found[i] for i in ids if i in found]
 
+    def complete(self, passage: Passage) -> Passage:
+        """The passage with its first and last sentences whole.
+
+        Passages are cut by size. One real cut fell inside "No se recomienda el uso d|e leche
+        de cabra": without its first words, the passage says the opposite of the guideline.
+        """
+        sql = "SELECT text FROM passages WHERE file = ? AND page = ? AND position = ?"
+        with closing(self._connect()) as db:
+            before, after = (
+                db.execute(sql, (passage.file, passage.page, passage.position + step)).fetchone() for step in (-1, 1)
+            )
+        text = passage.text
+        if before:
+            text = _missing_start(before[0], passage.text) + text
+        if after:
+            text += _missing_end(passage.text, after[0])
+        return replace(passage, text=text)
+
     def count(self) -> dict[str, int]:
         with closing(self._connect()) as db:
             passages, files = db.execute("SELECT count(*), count(DISTINCT file) FROM passages").fetchone()
@@ -100,3 +124,27 @@ class KeywordIndex:
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True)
+
+
+def _overlap(first: str, second: str) -> int:
+    """How many characters end the first text and also start the second."""
+    longest = min(len(first), len(second), REACH)
+    return next((size for size in range(longest, 9, -1) if first.endswith(second[:size])), 0)
+
+
+def _missing_start(before: str, text: str) -> str:
+    shared = _overlap(before, text)
+    if not shared:
+        return ""
+    head = before[:-shared][-REACH:]
+    starts = [match.end() for match in SENTENCE_START.finditer(head)]
+    return head[starts[-1] :] if starts else head[head.find(" ") + 1 :]
+
+
+def _missing_end(text: str, after: str) -> str:
+    shared = _overlap(text, after)
+    if not shared or SENTENCE_END.search(text[-1:]):
+        return ""
+    tail = after[shared:][:REACH]
+    end = SENTENCE_END.search(tail)
+    return tail[: end.end()] if end else tail[: tail.rfind(" ") + 1]

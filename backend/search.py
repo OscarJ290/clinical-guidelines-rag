@@ -55,6 +55,7 @@ class Searcher:
             result.passages = sorted(found, key=lambda p: best[p.id])[:limit]
             result.score = max(scores)
             result.milliseconds["rerank"] = round(1000 * (time.perf_counter() - searched))
+        result.passages = [self.keywords.complete(p) for p in result.passages]
         return result
 
 

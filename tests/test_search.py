@@ -1,6 +1,6 @@
 import pytest
 
-from backend.keywords import KeywordIndex
+from backend.keywords import KeywordIndex, Passage
 from backend.search import Searcher, fuse
 
 
@@ -32,6 +32,32 @@ def test_a_failed_build_keeps_the_index_that_worked(keywords, passages):
     with pytest.raises(RuntimeError):
         KeywordIndex.build(keywords.path, broken())
     assert KeywordIndex(keywords.path).count() == {"passages": 5, "documents": 4}
+
+
+def index_of(tmp_path, *texts):
+    passages = [Passage(f"A-001-01-ER__p1__c{n}", "A-001-01-ER", 1, n, "Leche", t) for n, t in enumerate(texts)]
+    return KeywordIndex.build(tmp_path / "cut.db", passages), passages
+
+
+def test_a_passage_cut_inside_a_sentence_gets_it_back(tmp_path):
+    """Copied from a real cut. The second passage alone says the opposite of the guideline."""
+    page = (
+        "La alergia se confirma con el retiro de la leche. No se recomienda el uso de leche de otros mamíferos "
+        "como cabra u oveja para el tratamiento. Se vigila el peso cada mes. Fin de la sección."
+    )
+    index, passages = index_of(tmp_path, page[:95], page[75:150], page[130:])
+    assert passages[1].text.startswith("e leche de otros mam")
+    assert index.complete(passages[1]).text == (
+        "No se recomienda el uso de leche de otros mamíferos como cabra u oveja para el tratamiento. "
+        "Se vigila el peso cada mes."
+    )
+    assert index.complete(passages[0]).text == page[: page.index(" Se vigila")]
+    assert index.complete(passages[2]).text.endswith("Fin de la sección.")
+
+
+def test_whole_sentences_and_unrelated_neighbours_are_left_alone(tmp_path):
+    index, passages = index_of(tmp_path, "Primera idea completa.", "Segunda idea completa.")
+    assert index.complete(passages[1]) == passages[1]
 
 
 def test_a_missing_index_says_what_to_run(tmp_path):
